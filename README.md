@@ -3,8 +3,11 @@
 Python (numpy/scipy) simulation framework to emulate PA imperfections (compression, AM/PM, memory),
 characterise them with conventional and neural behavioural models and compare accuracy and complexity.
 
+Full technical guide (imperfection definitions, metrics, status and actions): [pa_dl_characterization_guide.md](pa_dl_characterization_guide.md)
+
 ## Repository structure
 ```
+pa_dl_characterization_guide.md   canonical technical guide
 rfpa/            signals.py (OFDM, testbed emulation/loading), pa.py (PA ground truth),
                  models.py (Memory polynomial, RVTDNN), metrics.py, experiment.py
 scripts/run_comparison.py   end-to-end experiments -> results/
