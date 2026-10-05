@@ -1,4 +1,4 @@
-# 2. State of the art in PA behavioural modelling
+# 2. State of the art models for PA behavioural modelling
 
 Summary of the commonly cited literature families (from background knowledge; verify references before citing).
 
