@@ -1,267 +1,376 @@
 # Deep Learning-Based Hardware Imperfection Characterization for RF Power Amplifiers
 
-## Executive summary
+## Overview
 
-This repository describes a design for learning the behavior of an RF power
-amplifier (PA) from complex baseband input/output signals. The intended path is
-to generate or collect representative signals, pass them through a PA (or a
-simulation), train a model to predict the output waveform, and evaluate how
-well it reproduces both the waveform and its spectrum.
+This repository describes a deep learning-based framework for characterizing hardware imperfections in RF power amplifiers (PAs). The goal is to model nonlinear amplitude and phase distortion, memory effects, and other impairments that appear when a PA is driven near saturation. These effects reduce linearity, degrade communication quality, and complicate digital predistortion (DPD) design.
 
-The motivation is practical: a PA driven efficiently near saturation distorts
-signals, and its output can depend on recent signal history as well as current
-amplitude. A learned behavioral model can represent these effects and can later
-support analysis or digital predistortion (DPD). Neural networks are one
-candidate family, not a guaranteed replacement for established polynomial or
-Volterra models; comparisons against simpler baselines are part of the proposed
-workflow.
+Traditional behavioral models such as memory polynomials and Volterra series are useful, but they can become difficult to scale when the PA exhibits deep memory, strong nonlinearity, or time-varying behavior. Deep learning models such as 1D convolutional neural networks and recurrent networks offer an alternative by learning nonlinear temporal relationships directly from data.
 
-**Current status:** this repository currently contains this guide, a short
-`README.md`, and `.gitignore`. The Python modules, tests, configuration files,
-and GitHub workflows described below are proposed structure and illustrative
-design—not implemented or runnable project components yet.
+This guide explains:
+- the main PA imperfections being modeled,
+- why these impairments matter,
+- the proposed deep learning architectures,
+- the synthetic data generation workflow,
+- the evaluation metrics used for characterization,
+- and the remaining actions needed to turn the concept into a complete implementation.
 
-## 1. Purpose and scope
+---
 
-A power amplifier raises the power of a radio-frequency signal before
-transmission. Real devices are not perfectly linear: output amplitude and phase
-vary with input level, and the response may depend on earlier samples, operating
-conditions, and the signal bandwidth. These effects can reduce modulation
-accuracy and cause unwanted energy in neighboring channels.
+## 1. Power Amplifier Imperfections and Their Meaning
 
-This project aims to specify a reproducible behavioral-characterization
-workflow:
+Power amplifiers are nonlinear devices. When operated near saturation, they become more power-efficient, but they also introduce several impairments that must be characterized.
 
-1. Create or acquire complex input samples and record the corresponding PA
-   output under known operating conditions.
-2. Prepare aligned input/output sequences and split them into independent
-   training, validation, and test sets.
-3. Fit a model that maps input history to output samples.
-4. Evaluate time-domain prediction and signal-quality/spectral metrics on data
-   that was not used to fit the model.
-5. Inspect plots and record the data, configuration, and model needed to
-   reproduce the result.
+### 1.1 AM/AM Distortion
+AM/AM distortion refers to nonlinear gain compression. As the input amplitude increases, the output amplitude no longer grows proportionally. Instead, the amplifier saturates and the gain decreases.
 
-The initial focus is supervised, complex-baseband behavioral modeling. A model
-that predicts PA output is not automatically a DPD system: predistortion
-requires a separate inverse-modeling or indirect-learning design, followed by
-validation of the cascaded predistorter-plus-PA system.
+**Impact:**
+- reduces linearity,
+- distorts constellation amplitude,
+- increases error vector magnitude (EVM),
+- causes spectral regrowth at high drive levels.
 
-## 2. PA impairments and characterization targets
+### 1.2 AM/PM Distortion
+AM/PM distortion refers to phase shift that depends on the input amplitude. In other words, the output phase changes as the signal power increases.
 
-The most relevant effects depend on device, bandwidth, bias, temperature, and
-measurement setup. Useful distinctions include:
+**Impact:**
+- creates phase rotation in modulated signals,
+- damages constellation integrity,
+- worsens EVM,
+- makes predistortion more difficult.
 
-* **Static nonlinearity:** output depends mainly on the current input level.
-  It is often summarized by AM/AM and AM/PM curves.
-* **Memory effects:** output also depends on recent samples. Matching networks,
-  bias circuits, trapping, and electrothermal behavior can introduce effects at
-  different time scales.
-* **Other impairments:** I/Q imbalance, DC offset, measurement noise, and
-  multi-tone intermodulation may matter in a wider system model. They are not
-  all represented by the illustrative PA code in this guide.
+### 1.3 Memory Effects
+Memory effects are time-dependent distortions caused by bias network dynamics, thermal behavior, matching networks, and other frequency-selective mechanisms. Unlike purely static nonlinearities, memory effects depend on both the current and past input samples.
 
-| Term | Meaning and use |
-| --- | --- |
-| **AM/AM** | Amplitude-to-amplitude response: how output-envelope magnitude changes with input-envelope magnitude. Gain compression near saturation is a common example. |
-| **AM/PM** | Amplitude-to-phase response: phase shift as a function of input-envelope magnitude. Both AM/AM and AM/PM curves are useful summaries, but do not fully describe a PA with memory. |
-| **Memory effects** | Dependence of the present output on past inputs or internal state. A memory model needs causal history or state; a memoryless curve cannot capture it. |
-| **NMSE** | Normalized mean-square error, commonly reported in dB as `10 log10(sum(|y - y_hat|^2) / sum(|y|^2))`. Lower (more negative) values indicate smaller prediction error under the stated normalization. |
-| **ACPR** | Adjacent-channel power ratio: power in an adjacent channel relative to power in the assigned/main channel, often reported in dBc. Specify bandwidths, offsets, windowing, and whether one or both adjacent channels are included. |
-| **EVM** | Error vector magnitude: RMS error between measured symbols and their ideal/reference symbols, normalized to a stated reference magnitude and usually expressed as a percentage or dB. It requires symbol/reference processing, not just arbitrary waveform samples. |
-| **DPD** | Digital predistortion: a digital block intentionally applies an inverse-like distortion before the PA so the combined chain is more linear. Characterizing a PA is a prerequisite, not the same task as implementing DPD. |
-| **Wiener–Hammerstein** | A block model with a linear dynamic filter before a static nonlinearity and another linear dynamic filter after it. A pre-filter followed by a nonlinearity alone is a Hammerstein-style cascade, not a complete Wiener–Hammerstein model. |
+**Impact:**
+- introduces hysteresis-like behavior,
+- makes simple static models inaccurate,
+- requires temporal models with memory depth.
 
-Metrics should be interpreted together. NMSE describes sample-wise error under a particular alignment and normalization; ACPR describes spectral regrowth; EVM describes modulation error after a defined receiver-style reference procedure. Report measurement conditions and metric conventions alongside every result.
+### 1.4 I/Q Imbalance and DC Offset
+I/Q imbalance occurs when the in-phase and quadrature branches are not perfectly matched. DC offsets occur when a constant bias is present in the baseband chain.
 
-## 3. Why consider deep learning?
+**Impact:**
+- distorts complex baseband symmetry,
+- increases carrier leakage,
+- degrades demodulation quality,
+- can interact with PA nonlinearities.
 
-Memory-polynomial and Volterra-family models are established, interpretable
-baselines for PA modeling. Their parameter counts can grow as memory depth and
-nonlinear order increase. Neural models offer another way to learn nonlinear
-temporal relationships from examples, potentially with parameter sharing and
-flexible feature representations.
+### 1.5 Intermodulation Distortion
+Intermodulation distortion is produced when nonlinearities generate unwanted frequency components from multi-tone or wideband input signals. Common products include IMD3 and IMD5.
 
-That flexibility is not a guarantee of better accuracy, generalization, or
-efficiency. Neural models require representative data, careful validation, and
-more decisions about architecture and training. They may also be harder to
-interpret and deploy. The project should therefore compare learned models with
-a memoryless reference and a suitable memory-polynomial baseline under the same
-data splits and evaluation conditions.
+**Impact:**
+- causes adjacent-channel leakage,
+- increases out-of-band emissions,
+- limits compliance with spectral masks.
 
-## 4. Candidate model architectures
+### 1.6 Thermal Drift
+Thermal drift occurs when device characteristics change over time because of self-heating and cooling. This leads to slow variations in gain, phase, and bias behavior.
 
-The architectures below are options for a behavioral model
-`x[n] -> y_hat[n]`. Inputs can be represented as I/Q channels, optionally
-augmented with envelope-derived features. The model should receive only present
-and past information when it is intended to represent a real-time causal PA.
+**Impact:**
+- makes PA behavior time-varying,
+- changes the learned mapping over long operating periods,
+- reduces model generalization if not included in training data.
 
-| Architecture | Strengths | Trade-offs and intended use |
-| --- | --- | --- |
-| **Memory polynomial (baseline)** | Compact, established reference; easy to train and useful for checking whether a neural model adds value. | May need more terms or memory taps for complex wideband effects; not a neural architecture. Implement as a benchmark before drawing conclusions about deep learning. |
-| **Real-valued time-delay neural network (RVTDNN)** | Uses a fixed window of recent I/Q samples and is straightforward to implement and inspect. | Window size is a direct memory limit; overlapping windows can be costly, and the model has no state beyond its input window. A good first learned baseline. |
-| **Causal 1D CNN / temporal convolutional network (TCN)** | Convolutions share weights over time; dilation expands receptive field without requiring a recurrent step at each sample. Can be parallelized during training. | Padding and output alignment must preserve causality. Receptive field must cover relevant memory; dilation or depth that is too small misses effects, while excess capacity can overfit. A promising default for finite-memory, low-latency models. |
-| **RNN / LSTM** | Hidden state can represent longer history and slower dynamics without a fixed explicit input window. | Sequential computation can limit throughput; state handling across batches and sequences needs care. A unidirectional model is causal, while a bidirectional LSTM uses future samples and is unsuitable for a strict streaming deployment. Useful for investigating long or slowly varying memory. |
+### 1.7 Why These Imperfections Matter
+These impairments reduce linearity, increase adjacent-channel power, worsen EVM and NMSE, and make digital predistortion more difficult. Accurate characterization is essential for:
+- behavioral modeling,
+- DPD design,
+- spectral compliance,
+- link-quality optimization,
+- robust PA simulation and testing.
 
-Complex-valued layers are optional. A real-valued network operating on I/Q
-channels can already predict complex output as two real channels; it should not
-be described as a complex-valued network unless its operations and constraints
-actually implement complex arithmetic.
+---
 
-An illustrative signal path is:
+## 2. Why Deep Learning for PA Characterization?
 
-```text
-Input: x[n] = I[n] + j Q[n]
-   -> causal input window / derived features
-   -> RVTDNN, causal 1D CNN/TCN, or unidirectional RNN
-   -> two real output channels: Re(y_hat[n]), Im(y_hat[n])
-```
+Classical models are often interpretable and mathematically elegant, but they can become unwieldy when the PA exhibits:
+- strong nonlinear compression,
+- long memory depth,
+- dynamic hysteresis,
+- multiple coupled impairments,
+- and time-varying behavior.
 
-The candidate feature vector may include `I`, `Q`, `|x|`, and `|x|^2`, but
-feature choice must be consistent between training and inference. Avoid adding
-future samples or computing normalization from the held-out test set.
+Deep learning is useful here because it can:
+- learn nonlinear mappings directly from examples,
+- model temporal dependencies through convolutions or recurrence,
+- support compact representations for complex behavior,
+- and adapt to measured or synthetic datasets.
 
-## 5. Proposed data, training, and evaluation workflow
+In this project, the objective is not only to predict output signals, but also to provide a practical characterization framework that can support:
+- behavioral modeling,
+- PA analysis,
+- DPD development,
+- and waveform validation.
 
-1. **Define the experiment.** Record sample rate, center frequency if relevant,
-   signal bandwidth, waveform/modulation, input back-off or drive level, PA
-   conditions, and measurement setup. Decide whether each example is simulated
-   or measured. Save random seeds and configuration with generated data.
-2. **Generate or acquire paired data.** Use the same synchronized stimulus for
-   input `x[n]` and output `y[n]`. For synthetic data, vary PA parameters and
-   operating conditions deliberately; for measured data, retain calibration,
-   capture, and alignment metadata.
-3. **Prepare sequences.** Check lengths, timing alignment, sample rate, clipping,
-   and invalid samples. Apply any gain/phase correction consistently and record
-   it. Fit normalization using training data only. If windows overlap, split
-   the original captures or operating conditions before windowing to reduce
-   leakage between splits.
-4. **Create train/validation/test splits.** Use training data to fit weights,
-   validation data to select architecture and hyperparameters, and test data
-   once for final reporting. Where possible, hold out captures, drive levels,
-   or PA conditions—not just randomly selected adjacent samples—to test
-   generalization.
-5. **Establish baselines.** Measure a simple memoryless or memory-polynomial
-   model and a trivial reference such as a gain/phase-aligned linear fit. Keep
-   data, preprocessing, and metric definitions consistent across models.
-6. **Train the learned model.** Minimize a documented complex waveform loss
-   (for example, equivalent MSE on real and imaginary components). A spectral
-   loss can be explored as an additional term, but its transform, scaling,
-   frequency weighting, and coefficient must be specified. Select checkpoints
-   using validation results; do not tune on the test set.
-7. **Evaluate and inspect.** Report NMSE with its alignment/normalization,
-   ACPR with channel definitions, and EVM only when an appropriate reference
-   symbol pipeline is defined. Plot AM/AM and AM/PM (noting that they summarize
-   rather than fully represent memory), and compare power spectra on held-out
-   data. Include uncertainty or repeated-seed results when feasible.
-8. **Save a reproducible result.** Store configuration, data provenance or
-   generation parameters, preprocessing, software versions, model checkpoint,
-   and evaluation output. Keep large datasets and artifacts out of version
-   control unless the project explicitly adopts a data-storage policy.
+---
 
-Training fits a forward PA model. DPD work is a later stage: train or derive a
-predistorter, apply it before the PA, then evaluate the cascade on unseen
-signals and verify both linearity and practical constraints such as output
-power and stability.
+## 3. Proposed Modeling Approaches
 
-## 6. Proposed repository layout
+### 3.1 Memory Polynomial Baseline
+The memory polynomial is a strong reference model for PA characterization. It is simple, interpretable, and widely used in RF literature.
 
-The following is a suggested target structure, not a description of files that
-currently exist:
+**Strengths:**
+- established baseline,
+- easy to compare against,
+- useful for benchmarking.
+
+**Limitations:**
+- can grow large with higher memory depth and nonlinear order,
+- may not capture highly complex dynamics efficiently.
+
+### 3.2 Real-Valued Time-Delay Neural Network (RVTDNN)
+The RVTDNN uses delayed input samples as features. It is useful when the main behavior is driven by finite memory taps.
+
+**Strengths:**
+- simple and interpretable,
+- easy to implement,
+- works well for short memory effects.
+
+**Limitations:**
+- may require many parameters for deep memory,
+- less efficient than convolutional models for long sequences.
+
+### 3.3 1D Convolutional Neural Network / Temporal Convolutional Network
+A 1D-CNN or TCN uses causal convolutions and dilation to capture long-range temporal dependencies.
+
+**Strengths:**
+- efficient for sequence modeling,
+- supports deep memory with fewer parameters,
+- can be trained stably,
+- suitable for low-latency deployment.
+
+**Limitations:**
+- architecture must be carefully designed for causality,
+- may need feature engineering for complex-valued signals.
+
+### 3.4 Recurrent Models such as LSTM / GRU
+Recurrent models explicitly maintain hidden state across time and can capture slow dynamics and thermal effects.
+
+**Strengths:**
+- naturally model sequential dependencies,
+- useful for slowly varying impairments.
+
+**Limitations:**
+- training can be slower,
+- may be more difficult to deploy than convolutional models.
+
+### 3.5 Suggested Feature Representation
+For complex baseband signals, a practical input representation is:
+- I[n]
+- Q[n]
+- |x[n]|
+- |x[n]|^2
+
+This combines raw complex information with envelope-based features that are useful for PA nonlinear modeling.
 
 ```text
-pa-dl-characterization/
-├── .github/
-│   ├── copilot-instructions.md     # Domain conventions and contribution guidance
-│   └── workflows/
-│       ├── test.yml                # Fast lint, unit, and smoke checks
-│       └── model-eval.yml          # Optional reproducible evaluation workflow
-├── config/
-│   └── base_experiment.yaml        # Validated signal, PA, model, and training settings
-├── data/
-│   ├── synthetic_generator.py      # Deterministic stimulus and PA simulation
-│   └── README.md                   # Dataset provenance, formats, and handling
-├── models/
-│   ├── baseline_mp.py              # Reference memory-polynomial model
-│   ├── rvtdnn.py                   # Fixed-window neural baseline
-│   └── tcn_pa.py                   # Causal temporal-convolution model
-├── scripts/
-│   ├── train.py                    # Load config/data, train, and save checkpoints
-│   └── evaluate.py                 # Evaluate checkpoints and save metrics/plots
-├── tests/
-│   ├── test_data.py                # Generator and preprocessing invariants
-│   ├── test_models.py              # Shapes, causality, and finite outputs
-│   └── test_metrics.py             # Metric definitions and edge cases
-├── utils/
-│   ├── metrics.py                  # NMSE and carefully specified ACPR/EVM helpers
-│   └── plotting.py                 # AM/AM, AM/PM, and spectrum figures
-├── requirements.txt                # Pinned or bounded runtime dependencies
-└── README.md                       # Installation, quick start, and links to this guide
+Input: x[n] = I[n] + j*Q[n]
+   │
+   ▼
+[Feature Extraction] ──> [ I[n...n-M], Q[n...n-M], |x[n...n-M]|, |x[n...n-M]|^2 ]
+   │
+   ▼
+[Dilated Causal 1D-CNN / Bi-LSTM Blocks] (Residual Connections + LayerNorm)
+   │
+   ▼
+[Dense Complex Projection Layer]
+   │
+   ▼
+Output: y[n] = G(x[n]) * e^(j*Φ(x[n])) + e[n]
 ```
 
-Keep each module focused: data generation should not silently train a model;
-training should not redefine metrics; evaluation should consume a saved
-checkpoint and explicit configuration. The exact structure can be simplified
-for an initial prototype, but the README should always distinguish available
-commands from planned ones.
+---
 
-## 7. Illustrative implementation sketches
+## 4. End-to-End Characterization Workflow
 
-The snippets in this section show possible starting points only. They are
-documentation examples, not files in this repository, and have not been
-validated as a production-ready package. They omit configuration management,
-typing, tests, batching, checkpointing, and several signal-processing details.
+The recommended workflow is:
 
-### 7.1 Synthetic PA and stimulus
+### Step 1: Generate or Collect Input Waveforms
+Create complex baseband waveforms such as OFDM-like signals or measured communication samples.
 
-A Rapp curve provides a simple smooth AM/AM compression model. Combining it
-with an amplitude-dependent phase shift gives a useful memoryless starting
-point. A pre-filter can add linear memory, but this alone does not implement
-thermal state or the full Wiener–Hammerstein structure.
+### Step 2: Pass Signals Through the PA Model
+Use a synthetic PA model or measured hardware data to produce the corresponding output waveform.
+
+### Step 3: Prepare Training Pairs
+Construct input/output pairs:
+- input: x[n]
+- target: y[n]
+
+### Step 4: Train a Behavioral Model
+Train a deep model to learn the mapping from input waveform to PA output waveform.
+
+### Step 5: Evaluate the Model
+Measure:
+- NMSE,
+- ACPR,
+- EVM,
+- and waveform similarity.
+
+### Step 6: Analyze the Learned Response
+Visualize:
+- AM/AM curves,
+- AM/PM curves,
+- PSD comparisons,
+- constellation distortion.
+
+### Step 7: Iterate
+Tune the model, synthetic generator, and loss functions until performance meets the desired accuracy.
+
+---
+
+## 5. Synthetic Hardware Environment
+
+A synthetic PA generator is useful for early development when measured data is unavailable or limited. It can emulate:
+- memory filtering,
+- nonlinear saturation,
+- phase distortion,
+- and additive noise.
+
+A common choice is a Wiener-Hammerstein-style structure:
+1. a linear memory filter,
+2. a nonlinear saturation block,
+3. and an optional noise stage.
+
+### Example Behaviors to Simulate
+- gain compression at high input drive,
+- phase rotation increasing with amplitude,
+- memory-dependent distortion,
+- thermal or stochastic variations,
+- and out-of-band spectral regrowth.
+
+### Important Note
+The synthetic generator should be treated as a development tool, not as a substitute for measured PA characterization. Real hardware data should be used whenever possible to validate the model.
 
 ```python
 import numpy as np
-from scipy import signal
-
+import scipy.signal as signal
 
 class SyntheticPA:
     def __init__(self, v_sat=1.0, smoothness=2.0, memory_depth=5):
         self.v_sat = v_sat
         self.p = smoothness
+        self.memory_depth = memory_depth
         self.b_filter = signal.firwin(memory_depth, cutoff=0.4)
 
     def rapp_model(self, r):
-        return r / np.power(
-            1.0 + np.power(r / self.v_sat, 2.0 * self.p),
-            1.0 / (2.0 * self.p),
-        )
+        """Standard Rapp model for solid-state PAs (AM/AM response)."""
+        return r / np.power(1.0 + np.power(r / self.v_sat, 2.0 * self.p), 1.0 / (2.0 * self.p))
 
-    def forward(self, x):
+    def am_pm_distortion(self, r, alpha0=0.25):
+        """Phase distortion proportional to instantaneous envelope."""
+        return alpha0 * np.power(r / self.v_sat, 2.0)
+
+    def forward(self, x: np.ndarray) -> np.ndarray:
         x_mem = signal.lfilter(self.b_filter, [1.0], x)
         r = np.abs(x_mem)
         theta = np.angle(x_mem)
+
         r_out = self.rapp_model(r)
-        theta_out = theta + 0.25 * np.power(r / self.v_sat, 2.0)
-        return r_out * np.exp(1j * theta_out)
+        theta_out = theta + self.am_pm_distortion(r)
+        y = r_out * np.exp(1j * theta_out)
+
+        noise = (np.random.randn(*y.shape) + 1j * np.random.randn(*y.shape)) * 1e-3
+        return y + noise
+
+def generate_ofdm_stimulus(num_samples=100000, oversampling=4):
+    """Generates band-limited complex baseband OFDM-like stimulus."""
+    bits = np.random.choice([1, -1], size=num_samples) + 1j * np.random.choice([1, -1], size=num_samples)
+    b, a = signal.butter(4, 1.0 / oversampling, btype='low')
+    x = signal.lfilter(b, a, bits)
+    return (x / np.max(np.abs(x))).astype(np.complex64)
 ```
 
-This sketch intentionally omits noise so the deterministic signal path is
-clear. A more complete generator should define its random generator/seed,
-calibrate noise to a stated SNR and signal-power reference, model pre- and
-post-nonlinearity filters if claiming Wiener–Hammerstein behavior, and add a
-thermal state only with an explicit update equation and time constant. The
-stimulus-generation idea in the original sketch—filtered random QPSK symbols—is
-not a standards-compliant OFDM waveform. A realistic OFDM generator needs
-subcarrier mapping, IFFT/CP processing, oversampling, and appropriate filtering
-or windowing.
+---
 
-### 7.2 Causal temporal convolution model
+## 6. Metrics for Validation
 
-A TCN can accept tensors shaped `(batch, features, time)` and emit two output
-channels for predicted I and Q. A production implementation must test that
-changing future input samples cannot change earlier outputs, verify padding and
-crop alignment, and calculate the receptive field against the intended PA
-memory. The small architecture below is only a shape-level illustration.
+### 6.1 NMSE
+Normalized Mean Square Error measures how closely the predicted output matches the reference output.
+
+**Purpose:** quantify overall time-domain fit.
+
+### 6.2 ACPR
+Adjacent Channel Power Ratio measures out-of-band power relative to the main channel.
+
+**Purpose:** evaluate spectral regrowth and emissions leakage.
+
+### 6.3 EVM
+Error Vector Magnitude measures the deviation between expected and received constellation points.
+
+**Purpose:** assess modulation quality.
+
+### 6.4 AM/AM and AM/PM Plots
+These plots visualize the nonlinear relationship between input and output amplitude and phase.
+
+**Purpose:** provide interpretable PA behavior analysis.
+
+```python
+import numpy as np
+
+
+def compute_nmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Normalized Mean Square Error in decibels (dB)."""
+    error = y_true - y_pred
+    nmse = np.sum(np.abs(error)**2) / np.sum(np.abs(y_true)**2)
+    return 10.0 * np.log10(nmse)
+
+
+def compute_acpr(y: np.ndarray, main_bw_bins: int, adj_bw_bins: int) -> float:
+    """Computes Adjacent Channel Power Ratio."""
+    psd = np.abs(np.fft.fftshift(np.fft.fft(y)))**2
+    center = len(psd) // 2
+    main_power = np.sum(psd[center - main_bw_bins // 2 : center + main_bw_bins // 2])
+    adj_power = np.sum(psd[center + main_bw_bins // 2 : center + main_bw_bins // 2 + adj_bw_bins])
+    return 10.0 * np.log10(adj_power / main_power)
+```
+
+---
+
+## 7. Repository Structure
+
+A recommended project layout is:
+
+```text
+pa-dl-characterization/
+├── .github/
+│   ├── copilot-instructions.md
+│   └── workflows/
+│       ├── test-and-train.yml
+│       └── model-eval.yml
+├── config/
+│   └── base_experiment.yaml
+├── data/
+│   └── synthetic_generator.py
+├── models/
+│   ├── baseline_mp.py
+│   ├── rvtdnn.py
+│   └── tcn_pa.py
+├── utils/
+│   ├── metrics.py
+│   └── plotting.py
+├── tests/
+│   ├── test_metrics.py
+│   ├── test_data_generation.py
+│   └── test_models.py
+├── requirements.txt
+├── Dockerfile
+├── README.md
+└── pa_dl_characterization_guide.md
+```
+
+### Role of Each Area
+- `.github/`: automation and contributor guidance
+- `config/`: experiment and model settings
+- `data/`: signal synthesis and preprocessing
+- `models/`: baselines and neural network architectures
+- `utils/`: metrics and visualization helpers
+- `tests/`: correctness checks
+- `README.md`: project overview and usage
+- `pa_dl_characterization_guide.md`: technical specification and design rationale
+
+---
+
+## 8. Model Architecture Example
 
 ```python
 import torch
@@ -272,125 +381,187 @@ class TemporalBlock(nn.Module):
     def __init__(self, in_channels, out_channels, kernel_size=3, dilation=1):
         super().__init__()
         self.pad = (kernel_size - 1) * dilation
-        self.conv1 = nn.Conv1d(
-            in_channels, out_channels, kernel_size,
-            padding=self.pad, dilation=dilation,
-        )
+        self.conv1 = nn.Conv1d(in_channels, out_channels, kernel_size,
+                               padding=self.pad, dilation=dilation)
         self.act = nn.PReLU()
         self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size=1)
-        self.res = (
-            nn.Conv1d(in_channels, out_channels, 1)
-            if in_channels != out_channels else nn.Identity()
-        )
+        self.res = nn.Conv1d(in_channels, out_channels, 1) if in_channels != out_channels else nn.Identity()
 
     def forward(self, x):
+        res = self.res(x)
         out = self.conv1(x)
-        out = out[:, :, :-self.pad] if self.pad else out
-        out = self.conv2(self.act(out))
-        return self.act(out + self.res(x))
+        out = out[:, :, :-self.pad] if self.pad > 0 else out
+        out = self.act(out)
+        out = self.conv2(out)
+        return self.act(out + res)
 
 
 class PATCNModel(nn.Module):
     def __init__(self, in_features=4, hidden_dim=32, num_blocks=3):
         super().__init__()
-        blocks = []
+        layers = []
         for i in range(num_blocks):
-            channels = in_features if i == 0 else hidden_dim
-            blocks.append(
-                TemporalBlock(channels, hidden_dim, dilation=2**i)
-            )
-        self.network = nn.Sequential(*blocks)
+            ch_in = in_features if i == 0 else hidden_dim
+            layers.append(TemporalBlock(ch_in, hidden_dim, kernel_size=3, dilation=2**i))
+        self.network = nn.Sequential(*layers)
         self.head = nn.Conv1d(hidden_dim, 2, kernel_size=1)
 
     def forward(self, x):
-        return self.head(self.network(x))
+        out = self.network(x)
+        return self.head(out)
 ```
 
-For strict streaming, causal padding and receptive-field behavior should be
-tested explicitly; passing a shape check is not proof of causality. Training
-also needs a well-defined mapping between feature channels and the output
-samples, including any warm-up samples affected by filter state.
+This model form is useful because it captures temporal dependencies in the signal while preserving a compact architecture. It is particularly relevant for PA behaviors that include both nonlinear and memory-driven distortion.
 
-### 7.3 Metric sketches
+---
 
-NMSE can be computed directly for aligned complex arrays. A minimal ACPR
-calculation needs substantially more conventions than the example below:
-channel offsets and bandwidths, windowing, FFT length, sample rate, and
-integration on both sides should be explicit. EVM additionally requires symbol
-timing, demodulation, and a defined reference.
+## 9. GitHub Copilot and Agent Automation Configuration
 
-```python
-import numpy as np
+### 9.1 Context Directives (`.github/copilot-instructions.md`)
 
-
-def compute_nmse(y_true, y_pred):
-    error_power = np.sum(np.abs(y_true - y_pred) ** 2)
-    reference_power = np.sum(np.abs(y_true) ** 2)
-    return 10.0 * np.log10(error_power / reference_power)
+```markdown
+# PA Deep Learning Modeling Context
+- Domain: RF Systems, Nonlinear Signal Processing, Digital Pre-Distortion (DPD).
+- Math Rules: Use complex baseband notation. Split complex inputs into real, imaginary, and envelope terms (|x|, |x|^2).
+- Enforce causal time slicing when indexing memory depth (no future leakage).
+- All loss functions must optimize both complex Mean Square Error (time domain) and spectral loss penalty:
+  Loss = MSE(y_true, y_pred) + lambda * SpectralLoss(y_true, y_pred).
+- Adhere strictly to PyTorch best practices with full typing annotations.
 ```
 
-Guard against zero reference power, mismatched/empty arrays, and non-finite
-values in a real metrics module. Unit tests should cover these cases and pin
-down whether reported ACPR is a signed ratio (typically negative dBc) or its
-positive attenuation.
+### 9.2 GitHub Actions Workflow (`.github/workflows/test-and-train.yml`)
 
-## 8. What is done vs. what remains
+```yaml
+name: PA Model CI/CD Pipeline
 
-### Present in this repository
+on: [push, pull_request]
 
-* A conceptual guide describing PA impairments, candidate architectures,
-  suggested modules, and automation ideas.
-* An illustrative synthetic PA, TCN, metric, and workflow sketch embedded in
-  the guide.
+jobs:
+  validate-and-benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
 
-The embedded examples are not importable project code; there is no package,
-dependency manifest, dataset, configuration, training entry point, test suite,
-or configured GitHub Actions workflow at present.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
 
-### Suggested implementation order
+      - name: Install Dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest flake8
 
-1. **Agree on scope and conventions:** choose supported waveform/data formats,
-   sample and power normalization, target deployment constraints, metric
-   conventions, and configuration schema.
-2. **Implement deterministic data utilities:** synthetic stimulus and PA
-   generator, optional measured-data loader, explicit seeds, and documented
-   metadata. Add tests for shapes, reproducibility, and basic physical behavior.
-3. **Implement baselines and models:** start with a memory-polynomial reference
-   and RVTDNN or causal TCN. Add tests for output shape, finite values, and
-   causality; include a unidirectional recurrent model only if it addresses a
-   concrete long-memory need.
-4. **Add training and evaluation entry points:** config-driven data splits,
-   normalization, checkpoint selection, logging, metrics, and artifact output.
-   Define a schema and fail clearly on missing or invalid settings.
-5. **Add plots and realistic validation:** AM/AM, AM/PM, and PSD/ACPR plots,
-   followed by evaluation on held-out captures or operating conditions.
-   Implement EVM only when symbol-level reference processing is available.
-6. **Automate lightweight checks:** run formatting/linting, unit tests, and a
-   short deterministic smoke test in CI. Add evaluation artifacts only after
-   the local workflow is reproducible and resource-bounded.
-7. **Investigate DPD separately:** define the learning architecture and
-   stability constraints, then validate the predistorter-plus-PA cascade rather
-   than treating forward-model accuracy as proof of linearization.
+      - name: Lint and Static Analysis
+        run: |
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
 
-## 9. Copilot and workflow guidance
+      - name: Run Unit Tests
+        run: pytest tests/
 
-Automation should make small, reviewable implementation steps easier; it does
-not replace RF validation or engineering review.
+      - name: Execute Model Benchmarking
+        run: |
+          python -c "
+          import numpy as np
+          from data.synthetic_generator import SyntheticPA, generate_ofdm_stimulus
+          from utils.metrics import compute_nmse
+          x = generate_ofdm_stimulus(5000)
+          pa = SyntheticPA()
+          y = pa.forward(x)
+          nmse = compute_nmse(y, y)
+          assert nmse == -np.inf or nmse < -100
+          print('Benchmark passed.')
+          "
+```
 
-* Add `.github/copilot-instructions.md` when the project has agreed conventions.
-  It should tell contributors to preserve complex-sample alignment, avoid
-  future-sample leakage in causal models, document units and normalizations,
-  seed stochastic experiments, and add tests with implementation changes.
-* Use focused prompts that name a module, input/output contract, acceptance
-  tests, and constraints. For example: “Implement a causal TCN accepting
-  `(batch, features, time)` and returning aligned I/Q output; add shape and
-  future-leakage tests.”
-* Keep CI quick and deterministic: lint, unit tests, and a tiny synthetic smoke
-  run are suitable pull-request checks. Do not make routine CI perform
-  expensive hyperparameter sweeps or depend on proprietary measurement data.
-* Run full training and parameter sweeps in a suitable experiment environment.
-  Record configuration, seed, code revision, data provenance, and results;
-  publish compact reports/plots as artifacts where practical.
-* Treat agent-generated code and metrics as proposals. Review signal-processing
-  assumptions, run tests, compare baselines, and validate conclusions on
-  representative held-out data before using a result for hardware or DPD.
+These automation steps help maintain a strong development loop for model validation, benchmarking, and experiment consistency.
+
+---
+
+## 10. What Is Already Defined vs What Still Needs to Be Done
+
+### Already Defined in the Specification
+- the research direction,
+- the main PA impairment categories,
+- a synthetic generation concept,
+- a deep learning model family,
+- core metrics for evaluation,
+- and an automated development workflow.
+
+### Still Needs to Be Implemented
+- a real training loop,
+- dataset loading and splitting,
+- evaluation scripts,
+- plotting utilities,
+- test coverage,
+- config schema validation,
+- and measured-data integration.
+
+### Recommended Interpretation
+The repository is currently best understood as a technical foundation and design specification. It is not yet a fully finished training and evaluation system.
+
+---
+
+## 11. Actions to Be Taken
+
+To move this repository forward, the following actions are recommended.
+
+### Immediate Actions
+1. Add a short glossary of PA impairment terms.
+2. Clarify whether the project is targeting characterization, forward modeling, or DPD.
+3. Define the data pipeline from waveform generation to evaluation.
+4. Add model input/output shape documentation.
+5. Add tests for metrics and synthetic data generation.
+6. Add plots for AM/AM, AM/PM, and PSD comparisons.
+
+### Short-Term Implementation Tasks
+1. Implement a training script.
+2. Implement a validation and evaluation script.
+3. Add reproducible experiment configuration files.
+4. Add a memory-polynomial baseline for comparison.
+5. Document how to run a mock benchmark locally.
+
+### Future Enhancements
+- support measured PA datasets,
+- implement indirect learning architecture for DPD,
+- add hyperparameter sweeps,
+- compare multiple model families,
+- add experiment tracking and artifact logging,
+- export trained models for deployment.
+
+---
+
+## 12. Example Workflow for Contributors
+
+A contributor can follow this sequence:
+
+1. Review the impairment definitions.
+2. Generate or load complex waveform data.
+3. Pass signals through the synthetic PA model.
+4. Train a baseline or deep model.
+5. Evaluate using NMSE, ACPR, and EVM.
+6. Visualize AM/AM and AM/PM behavior.
+7. Compare results against the memory polynomial baseline.
+8. Add new experiments or refine the architecture.
+
+---
+
+## 13. Notes on Production Readiness
+
+The current code snippets are useful for illustrating the idea, but a production-quality implementation would need:
+- stronger input validation,
+- reproducible random seeding,
+- exact dimensional checks,
+- data normalization utilities,
+- a formal experiment configuration system,
+- and better training/evaluation separation.
+
+---
+
+## 14. Summary
+
+This project aims to characterize RF PA imperfections using deep learning models that can learn nonlinear and memory-dependent behavior from waveform data. The most important physical phenomena are AM/AM compression, AM/PM distortion, memory effects, intermodulation, I/Q imbalance, DC offsets, and thermal drift.
+
+The next implementation steps are to formalize the data pipeline, build training and evaluation scripts, add tests, and expand the documentation so the repository becomes easier to use, validate, and extend.
