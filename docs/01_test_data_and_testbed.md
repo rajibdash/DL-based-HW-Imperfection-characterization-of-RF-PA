@@ -1,4 +1,4 @@
-# 1. Test data and testbed data for PA imperfections
+# 1. Test data and testbed requirements for PA imperfections
 
 ## Sources of realistic data
 | Option | Description |

@@ -1,4 +1,4 @@
-# 3. Analytical study (see `results/results.md` for generated numbers)
+# 3. Analytical takeaways (see `results/results.md` for generated numbers)
 
 **Imperfection model.** Memory filter `H1(z)` -> Saleh nonlinearity -> `H2(z)`.
 For a Saleh/Rapp characteristic `y = F(|x|) e^{j Phi(|x|)} x`, a Taylor expansion gives odd-order
